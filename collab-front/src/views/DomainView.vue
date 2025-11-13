@@ -1,45 +1,128 @@
 <template>
   <div>
     <h2>Requests to {{ domain.name }}
-      <button @click="copyAccessKey()" :title="accessKeyTooltip">
+      <button @click="copyAccessKey()" :title="accessKeyTooltip" class="icon-btn">
         <span class="material-icons">share</span>
         <span v-if="showAccessKeyTooltip" class="tooltip">Copied!</span>
       </button>
-      <button @click="copyDomain()" :title="domainTooltip">
+      <button @click="copyDomain()" :title="domainTooltip" class="icon-btn">
         <span class="material-icons">content_copy</span>
         <span v-if="showDomainTooltip" class="tooltip">Copied!</span>
       </button>
     </h2>
-    <button @click="editPaths">Edit custom HTTP responses</button>
-    <button @click="editDnsRecords">Edit DNS records</button>
-    <button @click="manualFetch">Refresh</button>
     
-    <!-- Toggle buttons for HTTP/DNS/SMTP -->
-    <div class="toggle-section">
-      <button 
-        @click="toggleHttp" 
-        :class="{ active: showHttp }"
-        class="toggle-btn"
-      >
-        HTTP {{ showHttp ? '✓' : '✗' }}
-      </button>
-      <button 
-        @click="toggleDns" 
-        :class="{ active: showDns }"
-        class="toggle-btn"
-      >
-        DNS {{ showDns ? '✓' : '✗' }}
-      </button>
-      <button 
-        @click="toggleSmtp" 
-        :class="{ active: showSmtp }"
-        class="toggle-btn"
-      >
-        SMTP {{ showSmtp ? '✓' : '✗' }}
-      </button>
+    <!-- Main toolbar -->
+    <div class="main-toolbar">
+      <!-- Domain actions -->
+      <div class="toolbar-group">
+        <button @click="editPaths" class="toolbar-btn" title="Edit custom HTTP responses">
+          <span class="material-icons">code</span>
+          <span class="btn-text">HTTP Responses</span>
+        </button>
+        <button @click="editDnsRecords" class="toolbar-btn" title="Edit DNS records">
+          <span class="material-icons">dns</span>
+          <span class="btn-text">DNS Records</span>
+        </button>
+      </div>
+      
+      <div class="toolbar-separator"></div>
+      
+      <!-- View mode toggle -->
+      <div class="toolbar-group">
+        <button 
+          @click="switchToLiveMode" 
+          :class="{ active: viewMode === 'live' }"
+          class="mode-btn"
+        >
+          Live Feed
+          <span v-if="newRequestsCount > 0 && isLivePaused" class="badge">
+            {{ newRequestsCount }}
+          </span>
+        </button>
+        <button 
+          @click="switchToArchiveMode" 
+          :class="{ active: viewMode === 'archive' }"
+          class="mode-btn"
+        >
+          Archive
+        </button>
+      </div>
+      
+      <div class="toolbar-separator"></div>
+      
+      <!-- Type filters -->
+      <div class="toolbar-group">
+        <button 
+          @click="toggleHttp" 
+          :class="{ active: showHttp }"
+          class="toggle-btn"
+          title="Toggle HTTP requests"
+        >
+          HTTP {{ showHttp ? '✓' : '✗' }}
+        </button>
+        <button 
+          @click="toggleDns" 
+          :class="{ active: showDns }"
+          class="toggle-btn"
+          title="Toggle DNS requests"
+        >
+          DNS {{ showDns ? '✓' : '✗' }}
+        </button>
+        <button 
+          @click="toggleSmtp" 
+          :class="{ active: showSmtp }"
+          class="toggle-btn"
+          title="Toggle SMTP requests"
+        >
+          SMTP {{ showSmtp ? '✓' : '✗' }}
+        </button>
+      </div>
     </div>
-    
-    <div class="filter-section">
+
+    <!-- Live Feed controls -->
+    <div v-if="viewMode === 'live'" class="live-controls">
+      <button 
+        @click="toggleLivePause"
+        class="live-btn"
+        :class="{ 'active': !isLivePaused }"
+      >
+        <span class="material-icons">{{ isLivePaused ? 'pause_circle' : 'fiber_manual_record' }}</span>
+        <span class="btn-text">Live</span>
+      </button>
+      <span class="info">Showing {{ liveRequestsCount }} / {{ liveFeedLimit }} requests</span>
+    </div>
+
+    <!-- Archive controls -->
+    <div v-if="viewMode === 'archive'" class="archive-controls">
+      <div class="search-section">
+        <input 
+          v-model="archiveSearchQuery" 
+          @input="performArchiveSearch"
+          placeholder="Search requests..."
+          type="search"
+          class="search-input"
+        />
+      </div>
+      <div class="pagination-section">
+        <button @click="prevPage" :disabled="archivePage === 1 || archiveLoading">Previous</button>
+        <span>Page</span>
+        <input 
+          type="number" 
+          v-model.number="archivePageInput" 
+          @keyup.enter="goToPage"
+          @blur="goToPage"
+          :min="1" 
+          :max="totalPages"
+          class="page-input"
+          :disabled="archiveLoading"
+        />
+        <span>of {{ totalPages }}</span>
+        <button @click="nextPage" :disabled="!archiveHasMore || archiveLoading">Next</button>
+        <span v-if="archiveTotal > 0" class="total-info">(Total: {{ archiveTotal }})</span>
+      </div>
+    </div>
+
+    <div class="filter-section" v-if="viewMode === 'live'">
       <label for="pattern-select">Filter by pattern:</label>
       <select id="pattern-select" v-model="selectedPatternId" @change="filterByPattern">
         <option :value="null">All requests</option>
@@ -50,14 +133,32 @@
     </div>
  
    <div class="requests-container">
-      <ul class="request-list">
-        <li v-for="request in filteredRequests" :key="request.id" @click="selectRequest(request)">
-          <span class="method" :data-method="request.displayMethod" :class="{ 'dns-method': request.type === 'dns', 'smtp-method': request.type === 'smtp' }">{{ request.displayMethod }}</span>
+      <ul class="request-list" v-if="!archiveLoading">
+        <li 
+          v-for="request in filteredRequests" 
+          :key="request.id" 
+          @click="selectRequest(request)"
+          :class="{ 'pinned': pinnedRequests.has(request.id), 'selected': selectedRequestId === request.id }"
+        >
+          <button 
+            @click.stop="togglePin(request)"
+            class="pin-btn"
+            :class="{ 'pinned': pinnedRequests.has(request.id) }"
+            :title="pinnedRequests.has(request.id) ? 'Unpin' : 'Pin'"
+          >
+            <span class="material-icons">push_pin</span>
+          </button>
+          <span 
+            class="method" 
+            :data-method="request.displayMethod" 
+            :class="{ 'dns-method': request.type === 'dns', 'smtp-method': request.type === 'smtp' }"
+          >{{ request.displayMethod }}</span>
           <span class="path">{{ request.displayPath }}</span>
           <span class="datetime">{{ request.datetime }}</span>
           <span class="ip">{{ request.ip }}</span>
         </li>
       </ul>
+      <div v-if="archiveLoading" class="loading">Loading...</div>
       <div class="request-details" v-if="selectedRequest">
         <h3>Request details</h3>
         <template v-if="selectedRequest.type === 'http'">
@@ -101,7 +202,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, computed } from 'vue';
+import { ref, onMounted, onUnmounted, computed, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useDomainStore } from '../stores/domainStore';
 import { showSuccess, showError, showWarning, showInfo } from '../stores/notifications';
@@ -109,6 +210,7 @@ import { showSuccess, showError, showWarning, showInfo } from '../stores/notific
 const store = useDomainStore();
 const router = useRouter();
 const selectedRequest = ref(null);
+const selectedRequestId = ref(null);
 const requests = ref([]);
 const dnsRequests = ref([]);
 const smtpRequests = ref([]);
@@ -116,6 +218,72 @@ const patterns = ref([]);
 const selectedPatternId = ref(null);
 const domain = store.getDomain(parseInt(router.currentRoute.value.params.id));
 
+// View modes
+const viewMode = ref('live'); // 'live' | 'archive'
+
+// Live Feed mode
+const liveFeedLimit = ref(100);
+const isLivePaused = ref(false);
+const pinnedRequests = ref(new Set());
+const pinnedRequestsData = ref(new Map());
+
+const getStorageKey = () => {
+  const domainId = router.currentRoute.value.params.id;
+  if (!domainId) {
+    return null;
+  }
+  return `pinnedRequests_${domainId}`;
+};
+
+const savePinnedRequests = () => {
+  const storageKey = getStorageKey();
+  if (!storageKey) {
+    return;
+  }
+  
+  try {
+    const data = {
+      pinnedIds: Array.from(pinnedRequests.value),
+      pinnedData: Object.fromEntries(pinnedRequestsData.value)
+    };
+    localStorage.setItem(storageKey, JSON.stringify(data));
+  } catch (error) {
+    console.error('Failed to save pinned requests to localStorage:', error);
+  }
+};
+
+const loadPinnedRequests = () => {
+  pinnedRequests.value = new Set();
+  pinnedRequestsData.value = new Map();
+  
+  const storageKey = getStorageKey();
+  if (!storageKey) {
+    return;
+  }
+  
+  try {
+    const stored = localStorage.getItem(storageKey);
+    if (stored) {
+      const data = JSON.parse(stored);
+      pinnedRequests.value = new Set(data.pinnedIds || []);
+      pinnedRequestsData.value = new Map(Object.entries(data.pinnedData || {}));
+    }
+  } catch (error) {
+    console.error('Failed to load pinned requests from localStorage:', error);
+  }
+};
+const newRequestsCount = ref(0);
+
+// Archive mode
+const archivePage = ref(1);
+const archivePageInput = ref(1);
+const archivePageSize = ref(50);
+const archiveTotal = ref(0);
+const archiveHasMore = ref(false);
+const archiveSearchQuery = ref('');
+const archiveLoading = ref(false);
+
+// Common
 const lastUpdate = ref(null);
 const intervalId = ref(null);
 
@@ -157,21 +325,36 @@ const sortedRequests = computed(() => {
     }))
   ];
   
-  // Удаляем дубликаты по id
   const uniqueRequests = allRequests.filter((request, index, self) => 
     index === self.findIndex(r => r.id === request.id)
   );
   
-  return uniqueRequests.sort((a, b) => {
+  const pinned = uniqueRequests.filter(r => pinnedRequests.value.has(r.id));
+  const unpinned = uniqueRequests.filter(r => !pinnedRequests.value.has(r.id));
+  
+  const sortByTimestamp = (a, b) => {
     const dateA = new Date(a.datetime).getTime();
     const dateB = new Date(b.datetime).getTime();
     return dateB - dateA;
-  });
+  };
+  
+  pinned.sort(sortByTimestamp);
+  unpinned.sort(sortByTimestamp);
+  
+  return [...pinned, ...unpinned];
+});
+
+const liveRequestsCount = computed(() => {
+  return sortedRequests.value.length;
+});
+
+const totalPages = computed(() => {
+  return Math.ceil(archiveTotal.value / archivePageSize.value) || 1;
 });
 
 const filteredRequests = computed(() => {
-  return sortedRequests.value.filter(request => {
-    if (showHttp.value && showDns.value) {
+  let filtered = sortedRequests.value.filter(request => {
+    if (showHttp.value && showDns.value && showSmtp.value) {
       return true;
     }
     if (showHttp.value && request.type === 'http') {
@@ -185,6 +368,12 @@ const filteredRequests = computed(() => {
     }
     return false;
   });
+  
+  if (viewMode.value === 'live') {
+    filtered = trimLiveFeed(filtered);
+  }
+  
+  return filtered;
 });
 
 const fetchPatterns = async () => {
@@ -219,133 +408,614 @@ const fetchPatterns = async () => {
   }
 };
 
-const fetchRequests = async () => {
+// UTF-8 version of atob
+function atou(str) {
+    return decodeURIComponent(escape(window.atob(str)));
+}
+
+const processHttpRequest = (request) => ({
+  method: request.method,
+  path: request.path,
+  raw: atou(request.rawrequest),
+  datetime: new Date(request.timestamp * 1000).toLocaleString(),
+  ip: request.userip,
+  timestamp: request.timestamp,
+});
+
+const processDnsRequest = (request) => ({
+  qname: request.qname,
+  qtype: request.qtype,
+  datetime: new Date(request.timestamp * 1000).toLocaleString(),
+  ip: request.userip,
+  timestamp: request.timestamp,
+});
+
+const processSmtpRequest = (request) => ({
+  from: request.from,
+  to: request.to,
+  data: atou(request.data),
+  datetime: new Date(request.timestamp * 1000).toLocaleString(),
+  ip: request.userip,
+  timestamp: request.timestamp,
+});
+
+const trimLiveFeed = (requestsList) => {
+  if (requestsList.length <= liveFeedLimit.value) {
+    return requestsList;
+  }
+  
+  const pinned = requestsList.filter(r => pinnedRequests.value.has(r.id));
+  const unpinned = requestsList.filter(r => !pinnedRequests.value.has(r.id));
+  
+  const keepCount = liveFeedLimit.value - pinned.length;
+  const toKeep = [
+    ...pinned,
+    ...unpinned.slice(0, Math.max(0, keepCount))
+  ];
+  
+  return toKeep;
+};
+
+const fetchLiveRequests = async () => {
+  if (isLivePaused.value) {
+    const count = await countNewRequests();
+    newRequestsCount.value += count;
+    return;
+  }
+
   try {
     if (!domain) {
-      showError({
-        title: 'Domain not found'
-      });
+      showError({ title: 'Domain not found' });
       return;
     }
-    const requestBody = { accessKey: domain.accessKey };
+    
+    const requestBody = { 
+      accessKey: domain.accessKey,
+      sort: 'desc'
+    };
     
     if (selectedPatternId.value !== null) {
       requestBody.patternId = selectedPatternId.value;
     }
     
-    if (lastUpdate.value !== null) {
+    if (lastUpdate.value === null) {
+      requestBody.limit = liveFeedLimit.value;
+    } else {
       requestBody.after = lastUpdate.value;
+      requestBody.limit = liveFeedLimit.value;
     }
     
-    // Fetch HTTP requests
-    const httpResponse = await fetch('/api/getRequests', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(requestBody)
-    });
-    if (!httpResponse.ok) {
-      showError({
-        title: 'Fetch error'
-      });
-      return;
-    }
-    const httpData = await httpResponse.json();
-    requests.value = [
-      ...requests.value,
-      ...httpData.map(request => ({
-        method: request.method,
-        path: request.path,
-        raw: atob(request.rawrequest),
-        datetime: new Date(request.timestamp * 1000).toLocaleString(),
-        ip: request.userip,
-        timestamp: request.timestamp,
-      }))
-    ];
+    const [httpResponse, dnsResponse, smtpResponse] = await Promise.all([
+      fetch('/api/getRequests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody)
+      }),
+      fetch('/api/getDNSRequests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody)
+      }),
+      fetch('/api/getSMTPRequests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody)
+      })
+    ]);
 
-    // Fetch DNS requests
-    const dnsResponse = await fetch('/api/getDNSRequests', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(requestBody)
-    });
-    if (!dnsResponse.ok) {
-      showError({
-        title: 'Fetch error'
-      });
+    if (!httpResponse.ok || !dnsResponse.ok || !smtpResponse.ok) {
+      showError({ title: 'Fetch error' });
       return;
     }
-    const dnsData = await dnsResponse.json();
-    dnsRequests.value = [
-      ...dnsRequests.value,
-      ...dnsData.map(request => ({
-        qname: request.qname,
-        qtype: request.qtype,
-        datetime: new Date(request.timestamp * 1000).toLocaleString(),
-        ip: request.userip,
-        timestamp: request.timestamp,
-      }))
-    ];
 
-    // Fetch SMTP requests
-    const smtpResponse = await fetch('/api/getSMTPRequests', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(requestBody)
-    });
-    if (!smtpResponse.ok) {
-      showError({
-        title: 'Fetch error'
+    const httpResult = await httpResponse.json();
+    const dnsResult = await dnsResponse.json();
+    const smtpResult = await smtpResponse.json();
+
+    const newHttp = httpResult.requests.map(processHttpRequest);
+    const newDns = dnsResult.requests.map(processDnsRequest);
+    const newSmtp = smtpResult.requests.map(processSmtpRequest);
+
+    if (lastUpdate.value === null) {
+      const pinnedHttp = requests.value.filter(r => {
+        const id = `http_${r.timestamp}_${r.method}_${r.path}_${r.ip}`;
+        return pinnedRequests.value.has(id);
       });
-      return;
+      const pinnedDns = dnsRequests.value.filter(r => {
+        const id = `dns_${r.timestamp}_${r.qname}_${r.qtype}_${r.ip}`;
+        return pinnedRequests.value.has(id);
+      });
+      const pinnedSmtp = smtpRequests.value.filter(r => {
+        const id = `smtp_${r.timestamp}_${r.from}_${r.to}_${r.ip}`;
+        return pinnedRequests.value.has(id);
+      });
+      
+      requests.value = [...pinnedHttp, ...newHttp];
+      dnsRequests.value = [...pinnedDns, ...newDns];
+      smtpRequests.value = [...pinnedSmtp, ...newSmtp];
+    } else {
+      requests.value = [...requests.value, ...newHttp];
+      dnsRequests.value = [...dnsRequests.value, ...newDns];
+      smtpRequests.value = [...smtpRequests.value, ...newSmtp];
     }
-    const smtpData = await smtpResponse.json();
-    smtpRequests.value = [
-      ...smtpRequests.value,
-      ...smtpData.map(request => ({
-        from: request.from,
-        to: request.to,
-        data: atob(request.data),
-        datetime: new Date(request.timestamp * 1000).toLocaleString(),
-        ip: request.userip,
-        timestamp: request.timestamp,
-      }))
-    ];
+
+    trimRequestsToLimit();
 
     lastUpdate.value = Math.floor(Date.now() / 1000);
   } catch (error) {
-    showError({
-      title: 'Fetch error'
-    });
+    showError({ title: 'Fetch error' });
+  }
+};
+
+const trimRequestsToLimit = () => {
+  const allRequests = sortedRequests.value;
+  if (allRequests.length <= liveFeedLimit.value) {
+    return;
+  }
+
+  const pinnedIds = pinnedRequests.value;
+  const selectedId = selectedRequestId.value;
+  
+  const pinned = allRequests.filter(r => pinnedIds.has(r.id));
+  const unpinned = allRequests.filter(r => !pinnedIds.has(r.id) && r.id !== selectedId);
+  
+  const keepCount = liveFeedLimit.value - pinned.length;
+  const toKeep = [
+    ...pinned,
+    ...unpinned.slice(0, Math.max(0, keepCount))
+  ];
+  
+  if (selectedId && !toKeep.some(r => r.id === selectedId)) {
+    const selected = allRequests.find(r => r.id === selectedId);
+    if (selected) {
+      toKeep.push(selected);
+    }
+  }
+  
+  const keepIds = new Set(toKeep.map(r => r.id));
+  
+  requests.value = requests.value.filter(r => {
+    const id = `http_${r.timestamp}_${r.method}_${r.path}_${r.ip}`;
+    return keepIds.has(id);
+  });
+  
+  dnsRequests.value = dnsRequests.value.filter(r => {
+    const id = `dns_${r.timestamp}_${r.qname}_${r.qtype}_${r.ip}`;
+    return keepIds.has(id);
+  });
+  
+  smtpRequests.value = smtpRequests.value.filter(r => {
+    const id = `smtp_${r.timestamp}_${r.from}_${r.to}_${r.ip}`;
+    return keepIds.has(id);
+  });
+};
+
+// Count new requests (for paused mode)
+const countNewRequests = async () => {
+  try {
+    if (!domain || !lastUpdate.value) return 0;
+    
+    const requestBody = {
+      accessKey: domain.accessKey,
+      after: lastUpdate.value,
+      limit: liveFeedLimit.value
+    };
+    
+    const [httpResponse, dnsResponse, smtpResponse] = await Promise.all([
+      fetch('/api/getRequests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody)
+      }),
+      fetch('/api/getDNSRequests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody)
+      }),
+      fetch('/api/getSMTPRequests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody)
+      })
+    ]);
+
+    if (!httpResponse.ok || !dnsResponse.ok || !smtpResponse.ok) {
+      return 0;
+    }
+
+    const httpResult = await httpResponse.json();
+    const dnsResult = await dnsResponse.json();
+    const smtpResult = await smtpResponse.json();
+
+    const count = (httpResult.requests?.length || 0) + 
+                  (dnsResult.requests?.length || 0) + 
+                  (smtpResult.requests?.length || 0);
+    
+    if (httpResult.hasMore || dnsResult.hasMore || smtpResult.hasMore) {
+      return count;
+    }
+    
+    return count;
+  } catch (error) {
+    return 0;
+  }
+};
+
+const fetchArchiveRequests = async () => {
+  archiveLoading.value = true;
+  
+  try {
+    if (!domain) {
+      showError({ title: 'Domain not found' });
+      return;
+    }
+    
+    const requestBody = {
+      accessKey: domain.accessKey,
+      limit: archivePageSize.value,
+      offset: (archivePage.value - 1) * archivePageSize.value,
+      sort: 'desc'
+    };
+    
+    if (archiveSearchQuery.value) {
+      requestBody.search = archiveSearchQuery.value;
+    }
+    
+    const beforeTimestamp = Math.floor(Date.now() / 1000);
+    requestBody.before = beforeTimestamp;
+    
+    const [httpResponse, dnsResponse, smtpResponse] = await Promise.all([
+      fetch('/api/getRequests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody)
+      }),
+      fetch('/api/getDNSRequests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody)
+      }),
+      fetch('/api/getSMTPRequests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody)
+      })
+    ]);
+
+    if (!httpResponse.ok || !dnsResponse.ok || !smtpResponse.ok) {
+      showError({ title: 'Fetch error' });
+      return;
+    }
+
+    const httpResult = await httpResponse.json();
+    const dnsResult = await dnsResponse.json();
+    const smtpResult = await smtpResponse.json();
+
+    requests.value = httpResult.requests.map(processHttpRequest);
+    dnsRequests.value = dnsResult.requests.map(processDnsRequest);
+    smtpRequests.value = smtpResult.requests.map(processSmtpRequest);
+
+    archiveTotal.value = Math.max(
+      httpResult.total || 0,
+      dnsResult.total || 0,
+      smtpResult.total || 0
+    );
+    
+    archiveHasMore.value = httpResult.hasMore || dnsResult.hasMore || smtpResult.hasMore;
+  } catch (error) {
+    showError({ title: 'Fetch error' });
+  } finally {
+    archiveLoading.value = false;
+  }
+};
+
+let searchTimeout = null;
+const performArchiveSearch = () => {
+  if (searchTimeout) {
+    clearTimeout(searchTimeout);
+  }
+  searchTimeout = setTimeout(() => {
+    archivePage.value = 1;
+    fetchArchiveRequests();
+  }, 500);
+};
+
+const switchToLiveMode = () => {
+  viewMode.value = 'live';
+  isLivePaused.value = false;
+  newRequestsCount.value = 0;
+  
+  archiveSearchQuery.value = '';
+  archivePage.value = 1;
+  
+  lastUpdate.value = null;
+  
+  pinnedRequestsData.value.forEach((pinnedRequest) => {
+    const existsInArrays = sortedRequests.value.some(r => r.id === pinnedRequest.id);
+    if (!existsInArrays) {
+      if (!pinnedRequest.addedFromArchive) {
+        pinnedRequest.addedFromArchive = true;
+      }
+      ensurePinnedRequestInArrays(pinnedRequest);
+    }
+  });
+  
+  fetchLiveRequests();
+  startLiveInterval();
+};
+
+const switchToArchiveMode = () => {
+  viewMode.value = 'archive';
+  
+  stopLiveInterval();
+  
+  fetchArchiveRequests();
+};
+
+
+const toggleLivePause = () => {
+  isLivePaused.value = !isLivePaused.value;
+  if (isLivePaused.value) {
+    stopLiveInterval();
+  } else {
+    newRequestsCount.value = 0;
+    startLiveInterval();
+    fetchLiveRequests();
+  }
+};
+
+
+const prevPage = () => {
+  if (archivePage.value > 1) {
+    archivePage.value--;
+    archivePageInput.value = archivePage.value;
+    fetchArchiveRequests();
+  }
+};
+
+const nextPage = () => {
+  if (archiveHasMore.value) {
+    archivePage.value++;
+    archivePageInput.value = archivePage.value;
+    fetchArchiveRequests();
+  }
+};
+
+const goToPage = () => {
+  const page = parseInt(archivePageInput.value);
+  if (isNaN(page) || page < 1 || page > totalPages.value) {
+    // Reset to current page if invalid
+    archivePageInput.value = archivePage.value;
+    return;
+  }
+  if (page !== archivePage.value) {
+    archivePage.value = page;
+    fetchArchiveRequests();
+  }
+};
+
+watch(archivePage, (newPage) => {
+  archivePageInput.value = newPage;
+});
+
+// Interval management
+const startLiveInterval = () => {
+  if (intervalId.value) {
+    clearInterval(intervalId.value);
+  }
+  intervalId.value = setInterval(fetchLiveRequests, 5000);
+};
+
+const stopLiveInterval = () => {
+  if (intervalId.value) {
+    clearInterval(intervalId.value);
+    intervalId.value = null;
   }
 };
 
 const filterByPattern = () => {
-  requests.value = [];
-  dnsRequests.value = [];
-  smtpRequests.value = [];
-  lastUpdate.value = null;
-  fetchRequests();
-};
-
-const manualFetch = () => {
-  fetchRequests();
+  if (viewMode.value === 'live') {
+    requests.value = [];
+    dnsRequests.value = [];
+    smtpRequests.value = [];
+    lastUpdate.value = null;
+    fetchLiveRequests();
+  }
 };
 
 onMounted(() => {
+  loadPinnedRequests();
+  
   fetchPatterns();
-  fetchRequests();
-  intervalId.value = setInterval(fetchRequests, 5000);
+  if (viewMode.value === 'live') {
+    pinnedRequestsData.value.forEach((pinnedRequest) => {
+      ensurePinnedRequestInArrays(pinnedRequest);
+    });
+    fetchLiveRequests();
+    startLiveInterval();
+  } else {
+    fetchArchiveRequests();
+  }
+});
+
+watch(() => router.currentRoute.value.params.id, (newId, oldId) => {
+  if (newId !== oldId) {
+    loadPinnedRequests();
+  }
 });
 
 onUnmounted(() => {
-  if (intervalId.value) {
-    clearInterval(intervalId.value);
-  }
+  stopLiveInterval();
 });
 
 const selectRequest = (request) => {
   selectedRequest.value = request;
+  selectedRequestId.value = request.id;
 };
+
+const togglePin = (request) => {
+  if (pinnedRequests.value.has(request.id)) {
+    const pinnedData = pinnedRequestsData.value.get(request.id);
+    pinnedRequests.value.delete(request.id);
+    pinnedRequestsData.value.delete(request.id);
+    
+    if (viewMode.value === 'live' && pinnedData && pinnedData.addedFromArchive) {
+      let existsInRawArrays = false;
+      if (request.type === 'http') {
+        existsInRawArrays = requests.value.some(r => {
+          const id = `http_${r.timestamp}_${r.method}_${r.path}_${r.ip}`;
+          return id === request.id;
+        });
+      } else if (request.type === 'dns') {
+        existsInRawArrays = dnsRequests.value.some(r => {
+          const id = `dns_${r.timestamp}_${r.qname}_${r.qtype}_${r.ip}`;
+          return id === request.id;
+        });
+      } else if (request.type === 'smtp') {
+        existsInRawArrays = smtpRequests.value.some(r => {
+          const id = `smtp_${r.timestamp}_${r.from}_${r.to}_${r.ip}`;
+          return id === request.id;
+        });
+      }
+      
+      if (!existsInRawArrays) {
+        return;
+      }
+      
+      let count = 0;
+      if (request.type === 'http') {
+        count = requests.value.filter(r => {
+          const id = `http_${r.timestamp}_${r.method}_${r.path}_${r.ip}`;
+          return id === request.id;
+        }).length;
+      } else if (request.type === 'dns') {
+        count = dnsRequests.value.filter(r => {
+          const id = `dns_${r.timestamp}_${r.qname}_${r.qtype}_${r.ip}`;
+          return id === request.id;
+        }).length;
+      } else if (request.type === 'smtp') {
+        count = smtpRequests.value.filter(r => {
+          const id = `smtp_${r.timestamp}_${r.from}_${r.to}_${r.ip}`;
+          return id === request.id;
+        }).length;
+      }
+      
+      if (count === 1) {
+        removePinnedRequestFromArrays(request);
+      }
+    }
+    
+    savePinnedRequests();
+  } else {
+    const existsInArrays = sortedRequests.value.some(r => r.id === request.id);
+    const addedFromArchive = !existsInArrays && viewMode.value === 'archive';
+    
+    pinnedRequests.value.add(request.id);
+    pinnedRequestsData.value.set(request.id, { 
+      ...request, 
+      addedFromArchive: addedFromArchive 
+    });
+    
+    if (viewMode.value === 'live') {
+      ensurePinnedRequestInArrays(request);
+    }
+    
+    savePinnedRequests();
+  }
+};
+
+const removePinnedRequestFromArrays = (request) => {
+  const matchesPinnedRequest = (r, pinnedReq) => {
+    if (pinnedReq.type === 'http') {
+      return r.timestamp === pinnedReq.timestamp &&
+             r.method === pinnedReq.method &&
+             r.path === pinnedReq.path &&
+             r.ip === pinnedReq.ip;
+    } else if (pinnedReq.type === 'dns') {
+      return r.timestamp === pinnedReq.timestamp &&
+             r.qname === pinnedReq.qname &&
+             r.qtype === pinnedReq.qtype &&
+             r.ip === pinnedReq.ip;
+    } else if (pinnedReq.type === 'smtp') {
+      return r.timestamp === pinnedReq.timestamp &&
+             r.from === pinnedReq.from &&
+             r.to === pinnedReq.to &&
+             r.ip === pinnedReq.ip;
+    }
+    return false;
+  };
+  
+  if (request.type === 'http') {
+    const index = requests.value.findIndex(r => matchesPinnedRequest(r, request));
+    if (index !== -1) {
+      requests.value.splice(index, 1);
+    }
+  } else if (request.type === 'dns') {
+    const index = dnsRequests.value.findIndex(r => matchesPinnedRequest(r, request));
+    if (index !== -1) {
+      dnsRequests.value.splice(index, 1);
+    }
+  } else if (request.type === 'smtp') {
+    const index = smtpRequests.value.findIndex(r => matchesPinnedRequest(r, request));
+    if (index !== -1) {
+      smtpRequests.value.splice(index, 1);
+    }
+  }
+};
+
+const ensurePinnedRequestInArrays = (request) => {
+  const exists = sortedRequests.value.some(r => r.id === request.id);
+  if (exists) {
+    return;
+  }
+  
+  const pinnedData = pinnedRequestsData.value.get(request.id);
+  if (pinnedData) {
+    pinnedData.addedFromArchive = true;
+  }
+  
+  if (request.type === 'http') {
+    const httpRequest = {
+      method: request.method,
+      path: request.path,
+      raw: request.raw,
+      datetime: request.datetime,
+      ip: request.ip,
+      timestamp: request.timestamp
+    };
+    requests.value = [httpRequest, ...requests.value];
+  } else if (request.type === 'dns') {
+    const dnsRequest = {
+      qname: request.qname,
+      qtype: request.qtype,
+      datetime: request.datetime,
+      ip: request.ip,
+      timestamp: request.timestamp
+    };
+    dnsRequests.value = [dnsRequest, ...dnsRequests.value];
+  } else if (request.type === 'smtp') {
+    const smtpRequest = {
+      from: request.from,
+      to: request.to,
+      data: request.data,
+      datetime: request.datetime,
+      ip: request.ip,
+      timestamp: request.timestamp
+    };
+    smtpRequests.value = [smtpRequest, ...smtpRequests.value];
+  }
+};
+
+watch([requests, dnsRequests, smtpRequests], () => {
+  if (selectedRequestId.value && viewMode.value === 'live') {
+    const allRequests = sortedRequests.value;
+    const stillExists = allRequests.some(r => r.id === selectedRequestId.value);
+    if (!stillExists) {
+      selectedRequest.value = null;
+      selectedRequestId.value = null;
+    }
+  }
+}, { deep: true });
 
 const copyAccessKey = async () => {
   try {
@@ -452,5 +1122,321 @@ button {
 
 button:last-of-type {
   margin-right: 0;
+}
+
+.icon-btn {
+  background: transparent;
+  border: none;
+  color: #e0e0e0;
+  cursor: pointer;
+  padding: 4px 8px;
+  margin-left: 8px;
+  border-radius: 4px;
+  transition: background 0.2s;
+}
+
+.icon-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.main-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 15px 0;
+  padding: 10px;
+  background: #1e1e1e;
+  border: 1px solid #333;
+  border-radius: 6px;
+  flex-wrap: wrap;
+}
+
+.toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.toolbar-separator {
+  width: 1px;
+  height: 24px;
+  background: #444;
+  margin: 0 4px;
+}
+
+.toolbar-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  background: #2a2a2a;
+  border: 1px solid #444;
+  color: #e0e0e0;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: all 0.2s;
+  font-size: 14px;
+}
+
+.toolbar-btn:hover {
+  background: #333;
+  border-color: #555;
+}
+
+.toolbar-btn .material-icons {
+  font-size: 18px;
+}
+
+.toolbar-btn .btn-text {
+  white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+  .toolbar-btn .btn-text {
+    display: none;
+  }
+  
+  .toolbar-btn {
+    padding: 6px;
+  }
+}
+
+.toggle-btn {
+  padding: 6px 12px;
+  background: #2a2a2a;
+  border: 1px solid #444;
+  color: #e0e0e0;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: all 0.2s;
+  font-size: 14px;
+}
+
+.toggle-btn:hover {
+  background: #333;
+  border-color: #555;
+}
+
+.toggle-btn.active {
+  background: #444;
+  color: #fff;
+  border-color: #666;
+}
+
+.mode-btn {
+  padding: 8px 16px;
+  border: 1px solid #444;
+  background: #1e1e1e;
+  color: #e0e0e0;
+  cursor: pointer;
+  border-radius: 4px;
+  position: relative;
+  transition: all 0.2s ease-in-out;
+}
+
+.mode-btn:hover {
+  background: #333;
+  border-color: #555;
+}
+
+.mode-btn.active {
+  background: #333;
+  color: #fff;
+  border-color: #555;
+  box-shadow: 0 0 0 1px #666;
+}
+
+.mode-btn .badge {
+  position: absolute;
+  top: -8px;
+  right: -8px;
+  background: #dc3545;
+  color: white;
+  border-radius: 50%;
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: bold;
+}
+
+.live-controls {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin: 10px 0;
+}
+
+.live-controls .info {
+  color: #666;
+  font-size: 14px;
+}
+
+.live-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  background: #2a2a2a;
+  border: 1px solid #444;
+  color: #e0e0e0;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: all 0.2s;
+  font-size: 14px;
+}
+
+.live-btn:hover {
+  background: #333;
+  border-color: #555;
+}
+
+.live-btn.active {
+  background: #444;
+  color: #fff;
+  border-color: #666;
+}
+
+.live-btn.active .material-icons {
+  color: #ff4444;
+}
+
+.live-btn .material-icons {
+  font-size: 18px;
+  transition: color 0.2s;
+}
+
+.live-btn .btn-text {
+  white-space: nowrap;
+}
+
+.archive-controls {
+  margin: 10px 0;
+}
+
+.search-section {
+  margin-bottom: 10px;
+}
+
+.search-input {
+  width: 300px;
+  padding: 8px;
+  background: #1e1e1e;
+  border: 1px solid #444;
+  color: #e0e0e0;
+  border-radius: 4px;
+  font-size: 14px;
+}
+
+.search-input:focus {
+  outline: none;
+  border-color: #555;
+  background: #2a2a2a;
+}
+
+.search-input::placeholder {
+  color: #666;
+}
+
+.pagination-section {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.pagination-section button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.page-input {
+  width: 60px;
+  padding: 4px 8px;
+  background: #1e1e1e;
+  border: 1px solid #444;
+  color: #e0e0e0;
+  border-radius: 4px;
+  text-align: center;
+  font-size: 14px;
+}
+
+.page-input:focus {
+  outline: none;
+  border-color: #555;
+  background: #2a2a2a;
+}
+
+.page-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.total-info {
+  color: #666;
+  font-size: 14px;
+}
+
+.loading {
+  padding: 20px;
+  text-align: center;
+  color: #666;
+}
+
+.request-list li.pinned {
+  background-color: #2a2a1e;
+  border-left: 3px solid #ffc107;
+}
+
+.request-list li.selected {
+  background-color: #1e2a3a;
+  border-left: 3px solid #007bff;
+}
+
+.request-list li.pinned.selected {
+  background-color: #2a2f3a;
+  border-left: 3px solid #ffc107;
+}
+
+.pin-btn {
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  padding: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 4px;
+  transition: background 0.2s;
+  color: #e0e0e0;
+}
+
+.pin-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.pin-btn .material-icons {
+  font-size: 20px;
+  color: #666;
+  transition: all 0.2s;
+}
+
+.pin-btn:hover .material-icons {
+  color: #999;
+}
+
+.pin-btn.pinned .material-icons {
+  color: #ffc107;
+}
+
+.pin-btn.pinned:hover .material-icons {
+  color: #ffd54f;
+}
+
+.pin-spacer {
+  width: 32px;
 }
 </style>

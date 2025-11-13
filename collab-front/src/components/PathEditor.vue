@@ -244,7 +244,7 @@ const addPath = () => {
 
 const addHeader = () => {
   if (selectedPath.value) {
-    if (selectedPath.value.responseheaders.push) {
+    if (selectedPath.value.responseheaders && selectedPath.value.responseheaders.push) {
       selectedPath.value.responseheaders.push({ key: '', value: '' });
     } else {
       selectedPath.value.responseheaders = [{ key: '', value: '' }];

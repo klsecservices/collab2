@@ -79,7 +79,7 @@ body {
 
 .request-list li {
   display: grid;
-  grid-template-columns: 80px minmax(200px, 1fr) 140px 110px;
+  grid-template-columns: 40px 80px minmax(200px, 1fr) 140px 110px;
   align-items: center;
   padding: 10px;
   border-bottom: 1px solid #333;

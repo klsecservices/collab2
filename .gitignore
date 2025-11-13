@@ -4,3 +4,4 @@
 /deploy-*.sh
 /passwd*
 /nginx.conf.*
+/certbot-plugin/
