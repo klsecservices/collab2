@@ -59,6 +59,9 @@ This guide provides step-by-step instructions for deploying the collab2 applicat
    ```bash
    COLLAB_IP=your_server_ip_here
    BASE_DOMAIN=your_domain_here
+   MCP_AUTH_TOKEN=generate_a_long_random_secret
+   # Optional: default domain key for MCP tools when access_key is omitted
+   # DEFAULT_ACCESS_KEY=your_domain_access_key
    ```
 
 2. **Generate TLS certificates**
@@ -109,16 +112,21 @@ This guide provides step-by-step instructions for deploying the collab2 applicat
    docker compose up --build -d
    ```
 
+### MCP server
+
+The `mcp` service exposes a remote MCP endpoint (Streamable HTTP) on port `8080` for Cursor and other MCP clients. It calls the admin API over the Docker network (no nginx basic auth). See [collab-mcp/README.md](collab-mcp/README.md) for tools and Cursor configuration.
+
 ### Verification
 
 After deployment, verify that:
 - The application is accessible at `https://*.your_domain_here` and `https://your_domain_here:31337`
+- The MCP endpoint responds at `https://your_domain_here:8080/health`
 - All services are running: `docker compose ps`
 
 ### Troubleshooting
 
 - **Certificate issues**: Ensure certificate paths in `docker-compose.yml` are correct
-- **Port conflicts**: Check if ports 80, 443, 53, 25, 587, and 31337 are available
+- **Port conflicts**: Check if ports 80, 443, 53, 25, 587, 8080, and 31337 are available
 - **Permission issues**: Ensure Docker has proper permissions to access certificate files
 
 ### Maintenance

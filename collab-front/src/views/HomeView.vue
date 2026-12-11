@@ -47,14 +47,18 @@ const domainTooltip = ref('Copy domain');
 
 const fetchDomains = async () => {
   try {
-    let to_remove = [];
-    for (let i = 0; i < store.domains.length; i++) {
-      const domain = store.domains[i];
-      const response = await fetch('/api/getDomain', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ accessKey: domain.accessKey })
-      });
+    const results = await Promise.all(
+      store.domains.map(async (domain, index) => {
+        const response = await fetch('/api/getDomain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accessKey: domain.accessKey })
+        });
+        return { index, domain, response };
+      })
+    );
+    const to_remove = [];
+    for (const { index, domain, response } of results) {
       if (response.ok) {
         const data = await response.json();
         domain.name = data.host;
@@ -63,7 +67,7 @@ const fetchDomains = async () => {
         domain.requestCountSmtp = data.requestCountSmtp;
       }
       if (response.status === 403) {
-        to_remove.push(i);
+        to_remove.push(index);
       }
     }
     for (let i = to_remove.length - 1; i >= 0; i--) {

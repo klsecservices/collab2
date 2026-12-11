@@ -554,24 +554,38 @@ input:checked + .slider:before {
 
 .domain-input {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   flex: 1;
+  border: 1px solid #444;
+  border-radius: 4px;
+  background: #222;
+  overflow: hidden;
 }
 
 .domain-input input {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
-  border-right: none;
+  border: none;
+  border-radius: 0;
+  padding: 6px;
+  background: #222;
+  flex: 1;
+  box-sizing: border-box;
+  outline: none;
+}
+
+.domain-input input:focus {
+  outline: none;
 }
 
 .domain-input span {
   background: #222;
-  padding: 5.5px 10px;
-  border: 1px solid #444;
-  border-left: none;
-  border-top-right-radius: 4px;
-  border-bottom-right-radius: 4px;
+  padding: 6px 10px;
+  border: none;
+  border-left: 1px solid #444;
   color: #b0bec5;
+  box-sizing: border-box;
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
 }
 
 .filter-section {

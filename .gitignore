@@ -5,3 +5,9 @@
 /passwd*
 /nginx.conf.*
 /certbot-plugin/
+collab-mcp/.venv/
+/collab-data/certs/*.pem
+/collab-data/static-records.json
+*.pyc
+*.pyo
+__pycache__

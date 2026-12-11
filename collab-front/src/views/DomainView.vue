@@ -112,13 +112,10 @@
           @keyup.enter="goToPage"
           @blur="goToPage"
           :min="1" 
-          :max="totalPages"
           class="page-input"
           :disabled="archiveLoading"
         />
-        <span>of {{ totalPages }}</span>
         <button @click="nextPage" :disabled="!archiveHasMore || archiveLoading">Next</button>
-        <span v-if="archiveTotal > 0" class="total-info">(Total: {{ archiveTotal }})</span>
       </div>
     </div>
 
@@ -278,10 +275,26 @@ const newRequestsCount = ref(0);
 const archivePage = ref(1);
 const archivePageInput = ref(1);
 const archivePageSize = ref(50);
-const archiveTotal = ref(0);
 const archiveHasMore = ref(false);
 const archiveSearchQuery = ref('');
 const archiveLoading = ref(false);
+const liveFetchInFlight = ref(false);
+let liveAbort = null;
+const typePrimed = { http: false, dns: false, smtp: false };
+
+const resetTypePrimed = () => {
+  typePrimed.http = false;
+  typePrimed.dns = false;
+  typePrimed.smtp = false;
+};
+
+const apiPost = (path, body, signal) =>
+  fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
 
 // Common
 const lastUpdate = ref(null);
@@ -348,10 +361,6 @@ const liveRequestsCount = computed(() => {
   return sortedRequests.value.length;
 });
 
-const totalPages = computed(() => {
-  return Math.ceil(archiveTotal.value / archivePageSize.value) || 1;
-});
-
 const filteredRequests = computed(() => {
   let filtered = sortedRequests.value.filter(request => {
     if (showHttp.value && showDns.value && showSmtp.value) {
@@ -414,15 +423,17 @@ function atou(str) {
 }
 
 const processHttpRequest = (request) => ({
+  mongoId: request.id,
   method: request.method,
   path: request.path,
-  raw: atou(request.rawrequest),
+  raw: request.rawrequest ? atou(request.rawrequest) : '',
   datetime: new Date(request.timestamp * 1000).toLocaleString(),
   ip: request.userip,
   timestamp: request.timestamp,
 });
 
 const processDnsRequest = (request) => ({
+  mongoId: request.id,
   qname: request.qname,
   qtype: request.qtype,
   datetime: new Date(request.timestamp * 1000).toLocaleString(),
@@ -431,9 +442,10 @@ const processDnsRequest = (request) => ({
 });
 
 const processSmtpRequest = (request) => ({
+  mongoId: request.id,
   from: request.from,
   to: request.to,
-  data: atou(request.data),
+  data: request.data ? atou(request.data) : '',
   datetime: new Date(request.timestamp * 1000).toLocaleString(),
   ip: request.userip,
   timestamp: request.timestamp,
@@ -456,94 +468,127 @@ const trimLiveFeed = (requestsList) => {
   return toKeep;
 };
 
+const buildLiveBody = (type, extra = {}) => {
+  const body = {
+    accessKey: domain.accessKey,
+    sort: 'desc',
+    limit: liveFeedLimit.value,
+    ...extra,
+  };
+  if (type === 'http' && selectedPatternId.value !== null) {
+    body.patternId = selectedPatternId.value;
+  }
+  if (lastUpdate.value !== null && typePrimed[type]) {
+    body.after = lastUpdate.value;
+  }
+  return body;
+};
+
+const mergePinned = (existing, incoming, idFn) => {
+  const pinned = existing.filter(r => pinnedRequests.value.has(idFn(r)));
+  return [...pinned, ...incoming];
+};
+
+const httpId = (r) => `http_${r.timestamp}_${r.method}_${r.path}_${r.ip}`;
+const dnsId = (r) => `dns_${r.timestamp}_${r.qname}_${r.qtype}_${r.ip}`;
+const smtpId = (r) => `smtp_${r.timestamp}_${r.from}_${r.to}_${r.ip}`;
+
 const fetchLiveRequests = async () => {
-  if (isLivePaused.value) {
-    const count = await countNewRequests();
-    newRequestsCount.value += count;
+  if (liveFetchInFlight.value || document.hidden) {
     return;
   }
+  liveFetchInFlight.value = true;
+  liveAbort = new AbortController();
+  const { signal } = liveAbort;
 
   try {
     if (!domain) {
       showError({ title: 'Domain not found' });
       return;
     }
-    
-    const requestBody = { 
-      accessKey: domain.accessKey,
-      sort: 'desc'
-    };
-    
-    if (selectedPatternId.value !== null) {
-      requestBody.patternId = selectedPatternId.value;
-    }
-    
-    if (lastUpdate.value === null) {
-      requestBody.limit = liveFeedLimit.value;
-    } else {
-      requestBody.after = lastUpdate.value;
-      requestBody.limit = liveFeedLimit.value;
-    }
-    
-    const [httpResponse, dnsResponse, smtpResponse] = await Promise.all([
-      fetch('/api/getRequests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      }),
-      fetch('/api/getDNSRequests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      }),
-      fetch('/api/getSMTPRequests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      })
-    ]);
 
-    if (!httpResponse.ok || !dnsResponse.ok || !smtpResponse.ok) {
+    if (isLivePaused.value) {
+      const count = await countNewRequests(signal);
+      if (!signal.aborted) {
+        newRequestsCount.value = count;
+      }
+      return;
+    }
+
+    const jobs = [];
+    if (showHttp.value) {
+      jobs.push(
+        apiPost('/api/getRequests', buildLiveBody('http'), signal).then(async (response) => ({
+          type: 'http',
+          response,
+        }))
+      );
+    }
+    if (showDns.value) {
+      jobs.push(
+        apiPost('/api/getDNSRequests', buildLiveBody('dns'), signal).then(async (response) => ({
+          type: 'dns',
+          response,
+        }))
+      );
+    }
+    if (showSmtp.value) {
+      jobs.push(
+        apiPost('/api/getSMTPRequests', buildLiveBody('smtp'), signal).then(async (response) => ({
+          type: 'smtp',
+          response,
+        }))
+      );
+    }
+
+    if (jobs.length === 0) {
+      return;
+    }
+
+    const settled = await Promise.all(jobs);
+    if (settled.some(({ response }) => !response.ok)) {
       showError({ title: 'Fetch error' });
       return;
     }
 
-    const httpResult = await httpResponse.json();
-    const dnsResult = await dnsResponse.json();
-    const smtpResult = await smtpResponse.json();
-
-    const newHttp = httpResult.requests.map(processHttpRequest);
-    const newDns = dnsResult.requests.map(processDnsRequest);
-    const newSmtp = smtpResult.requests.map(processSmtpRequest);
-
-    if (lastUpdate.value === null) {
-      const pinnedHttp = requests.value.filter(r => {
-        const id = `http_${r.timestamp}_${r.method}_${r.path}_${r.ip}`;
-        return pinnedRequests.value.has(id);
+    const timestamps = [];
+    for (const { type, response } of settled) {
+      const result = await response.json();
+      const incoming = result.requests || [];
+      incoming.forEach((r) => {
+        if (typeof r.timestamp === 'number') {
+          timestamps.push(r.timestamp);
+        }
       });
-      const pinnedDns = dnsRequests.value.filter(r => {
-        const id = `dns_${r.timestamp}_${r.qname}_${r.qtype}_${r.ip}`;
-        return pinnedRequests.value.has(id);
-      });
-      const pinnedSmtp = smtpRequests.value.filter(r => {
-        const id = `smtp_${r.timestamp}_${r.from}_${r.to}_${r.ip}`;
-        return pinnedRequests.value.has(id);
-      });
-      
-      requests.value = [...pinnedHttp, ...newHttp];
-      dnsRequests.value = [...pinnedDns, ...newDns];
-      smtpRequests.value = [...pinnedSmtp, ...newSmtp];
-    } else {
-      requests.value = [...requests.value, ...newHttp];
-      dnsRequests.value = [...dnsRequests.value, ...newDns];
-      smtpRequests.value = [...smtpRequests.value, ...newSmtp];
+      const replace = lastUpdate.value === null || !typePrimed[type];
+      if (type === 'http') {
+        const mapped = incoming.map(processHttpRequest);
+        requests.value = replace ? mergePinned(requests.value, mapped, httpId) : [...requests.value, ...mapped];
+        typePrimed.http = true;
+      } else if (type === 'dns') {
+        const mapped = incoming.map(processDnsRequest);
+        dnsRequests.value = replace ? mergePinned(dnsRequests.value, mapped, dnsId) : [...dnsRequests.value, ...mapped];
+        typePrimed.dns = true;
+      } else if (type === 'smtp') {
+        const mapped = incoming.map(processSmtpRequest);
+        smtpRequests.value = replace ? mergePinned(smtpRequests.value, mapped, smtpId) : [...smtpRequests.value, ...mapped];
+        typePrimed.smtp = true;
+      }
     }
 
     trimRequestsToLimit();
 
-    lastUpdate.value = Math.floor(Date.now() / 1000);
+    if (timestamps.length > 0) {
+      const maxTs = Math.max(...timestamps);
+      lastUpdate.value = lastUpdate.value === null ? maxTs : Math.max(lastUpdate.value, maxTs);
+    }
   } catch (error) {
+    if (error?.name === 'AbortError') {
+      return;
+    }
     showError({ title: 'Fetch error' });
+  } finally {
+    liveFetchInFlight.value = false;
   }
 };
 
@@ -590,53 +635,46 @@ const trimRequestsToLimit = () => {
   });
 };
 
-// Count new requests (for paused mode)
-const countNewRequests = async () => {
+const countNewRequests = async (signal) => {
   try {
     if (!domain || !lastUpdate.value) return 0;
-    
+
     const requestBody = {
       accessKey: domain.accessKey,
       after: lastUpdate.value,
-      limit: liveFeedLimit.value
+      limit: liveFeedLimit.value,
+      countOnly: true,
     };
-    
-    const [httpResponse, dnsResponse, smtpResponse] = await Promise.all([
-      fetch('/api/getRequests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      }),
-      fetch('/api/getDNSRequests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      }),
-      fetch('/api/getSMTPRequests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      })
-    ]);
 
-    if (!httpResponse.ok || !dnsResponse.ok || !smtpResponse.ok) {
+    const jobs = [];
+    if (showHttp.value) {
+      const body = { ...requestBody };
+      if (selectedPatternId.value !== null) {
+        body.patternId = selectedPatternId.value;
+      }
+      jobs.push(apiPost('/api/getRequests', body, signal));
+    }
+    if (showDns.value) {
+      jobs.push(apiPost('/api/getDNSRequests', requestBody, signal));
+    }
+    if (showSmtp.value) {
+      jobs.push(apiPost('/api/getSMTPRequests', requestBody, signal));
+    }
+    if (jobs.length === 0) {
       return 0;
     }
 
-    const httpResult = await httpResponse.json();
-    const dnsResult = await dnsResponse.json();
-    const smtpResult = await smtpResponse.json();
-
-    const count = (httpResult.requests?.length || 0) + 
-                  (dnsResult.requests?.length || 0) + 
-                  (smtpResult.requests?.length || 0);
-    
-    if (httpResult.hasMore || dnsResult.hasMore || smtpResult.hasMore) {
-      return count;
+    const responses = await Promise.all(jobs);
+    if (responses.some((response) => !response.ok)) {
+      return 0;
     }
-    
-    return count;
+
+    const results = await Promise.all(responses.map((response) => response.json()));
+    return results.reduce((sum, result) => sum + (result.requests?.length || 0), 0);
   } catch (error) {
+    if (error?.name === 'AbortError') {
+      return 0;
+    }
     return 0;
   }
 };
@@ -654,54 +692,56 @@ const fetchArchiveRequests = async () => {
       accessKey: domain.accessKey,
       limit: archivePageSize.value,
       offset: (archivePage.value - 1) * archivePageSize.value,
-      sort: 'desc'
+      sort: 'desc',
+      before: Math.floor(Date.now() / 1000),
     };
-    
+
     if (archiveSearchQuery.value) {
       requestBody.search = archiveSearchQuery.value;
     }
-    
-    const beforeTimestamp = Math.floor(Date.now() / 1000);
-    requestBody.before = beforeTimestamp;
-    
-    const [httpResponse, dnsResponse, smtpResponse] = await Promise.all([
-      fetch('/api/getRequests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      }),
-      fetch('/api/getDNSRequests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      }),
-      fetch('/api/getSMTPRequests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      })
-    ]);
 
-    if (!httpResponse.ok || !dnsResponse.ok || !smtpResponse.ok) {
+    const jobs = [];
+    if (showHttp.value) {
+      jobs.push(
+        apiPost('/api/getRequests', requestBody).then(async (response) => ({ type: 'http', response }))
+      );
+    } else {
+      requests.value = [];
+    }
+    if (showDns.value) {
+      jobs.push(
+        apiPost('/api/getDNSRequests', requestBody).then(async (response) => ({ type: 'dns', response }))
+      );
+    } else {
+      dnsRequests.value = [];
+    }
+    if (showSmtp.value) {
+      jobs.push(
+        apiPost('/api/getSMTPRequests', requestBody).then(async (response) => ({ type: 'smtp', response }))
+      );
+    } else {
+      smtpRequests.value = [];
+    }
+
+    const settled = await Promise.all(jobs);
+    if (settled.some(({ response }) => !response.ok)) {
       showError({ title: 'Fetch error' });
       return;
     }
 
-    const httpResult = await httpResponse.json();
-    const dnsResult = await dnsResponse.json();
-    const smtpResult = await smtpResponse.json();
-
-    requests.value = httpResult.requests.map(processHttpRequest);
-    dnsRequests.value = dnsResult.requests.map(processDnsRequest);
-    smtpRequests.value = smtpResult.requests.map(processSmtpRequest);
-
-    archiveTotal.value = Math.max(
-      httpResult.total || 0,
-      dnsResult.total || 0,
-      smtpResult.total || 0
-    );
-    
-    archiveHasMore.value = httpResult.hasMore || dnsResult.hasMore || smtpResult.hasMore;
+    let hasMore = false;
+    for (const { type, response } of settled) {
+      const result = await response.json();
+      hasMore = hasMore || !!result.hasMore;
+      if (type === 'http') {
+        requests.value = (result.requests || []).map(processHttpRequest);
+      } else if (type === 'dns') {
+        dnsRequests.value = (result.requests || []).map(processDnsRequest);
+      } else if (type === 'smtp') {
+        smtpRequests.value = (result.requests || []).map(processSmtpRequest);
+      }
+    }
+    archiveHasMore.value = hasMore;
   } catch (error) {
     showError({ title: 'Fetch error' });
   } finally {
@@ -729,6 +769,7 @@ const switchToLiveMode = () => {
   archivePage.value = 1;
   
   lastUpdate.value = null;
+  resetTypePrimed();
   
   pinnedRequestsData.value.forEach((pinnedRequest) => {
     const existsInArrays = sortedRequests.value.some(r => r.id === pinnedRequest.id);
@@ -746,9 +787,10 @@ const switchToLiveMode = () => {
 
 const switchToArchiveMode = () => {
   viewMode.value = 'archive';
-  
   stopLiveInterval();
-  
+  if (liveAbort) {
+    liveAbort.abort();
+  }
   fetchArchiveRequests();
 };
 
@@ -783,8 +825,7 @@ const nextPage = () => {
 
 const goToPage = () => {
   const page = parseInt(archivePageInput.value);
-  if (isNaN(page) || page < 1 || page > totalPages.value) {
-    // Reset to current page if invalid
+  if (isNaN(page) || page < 1) {
     archivePageInput.value = archivePage.value;
     return;
   }
@@ -819,12 +860,26 @@ const filterByPattern = () => {
     dnsRequests.value = [];
     smtpRequests.value = [];
     lastUpdate.value = null;
+    resetTypePrimed();
     fetchLiveRequests();
+  }
+};
+
+const onVisibilityChange = () => {
+  if (viewMode.value !== 'live' || isLivePaused.value) {
+    return;
+  }
+  if (document.hidden) {
+    stopLiveInterval();
+  } else {
+    fetchLiveRequests();
+    startLiveInterval();
   }
 };
 
 onMounted(() => {
   loadPinnedRequests();
+  document.addEventListener('visibilitychange', onVisibilityChange);
   
   fetchPatterns();
   if (viewMode.value === 'live') {
@@ -846,11 +901,60 @@ watch(() => router.currentRoute.value.params.id, (newId, oldId) => {
 
 onUnmounted(() => {
   stopLiveInterval();
+  if (liveAbort) {
+    liveAbort.abort();
+  }
+  document.removeEventListener('visibilitychange', onVisibilityChange);
 });
 
-const selectRequest = (request) => {
+const patchRequestField = (request, field, value) => {
+  request[field] = value;
+  if (selectedRequest.value && selectedRequest.value.id === request.id) {
+    selectedRequest.value = { ...selectedRequest.value, [field]: value };
+  }
+  if (request.type === 'http') {
+    const index = requests.value.findIndex((r) => httpId(r) === request.id);
+    if (index !== -1) {
+      requests.value[index] = { ...requests.value[index], [field]: value };
+    }
+  } else if (request.type === 'smtp') {
+    const index = smtpRequests.value.findIndex((r) => smtpId(r) === request.id);
+    if (index !== -1) {
+      smtpRequests.value[index] = { ...smtpRequests.value[index], [field]: value };
+    }
+  }
+};
+
+const loadRequestDetail = async (request) => {
+  if (!domain || !request.mongoId) {
+    return;
+  }
+  try {
+    const response = await apiPost('/api/getRequestDetail', {
+      accessKey: domain.accessKey,
+      id: request.mongoId,
+      type: request.type,
+    });
+    if (!response.ok) {
+      return;
+    }
+    const data = await response.json();
+    if (request.type === 'http' && data.rawrequest) {
+      patchRequestField(request, 'raw', atou(data.rawrequest));
+    } else if (request.type === 'smtp' && data.data) {
+      patchRequestField(request, 'data', atou(data.data));
+    }
+  } catch (error) {
+    showError({ title: 'Fetch error' });
+  }
+};
+
+const selectRequest = async (request) => {
   selectedRequest.value = request;
   selectedRequestId.value = request.id;
+  if ((request.type === 'http' && !request.raw) || (request.type === 'smtp' && !request.data)) {
+    await loadRequestDetail(request);
+  }
 };
 
 const togglePin = (request) => {
@@ -976,6 +1080,7 @@ const ensurePinnedRequestInArrays = (request) => {
   
   if (request.type === 'http') {
     const httpRequest = {
+      mongoId: request.mongoId,
       method: request.method,
       path: request.path,
       raw: request.raw,
@@ -986,6 +1091,7 @@ const ensurePinnedRequestInArrays = (request) => {
     requests.value = [httpRequest, ...requests.value];
   } else if (request.type === 'dns') {
     const dnsRequest = {
+      mongoId: request.mongoId,
       qname: request.qname,
       qtype: request.qtype,
       datetime: request.datetime,
@@ -995,6 +1101,7 @@ const ensurePinnedRequestInArrays = (request) => {
     dnsRequests.value = [dnsRequest, ...dnsRequests.value];
   } else if (request.type === 'smtp') {
     const smtpRequest = {
+      mongoId: request.mongoId,
       from: request.from,
       to: request.to,
       data: request.data,
@@ -1099,14 +1206,32 @@ const editPaths = () => {
 
 const toggleHttp = () => {
   showHttp.value = !showHttp.value;
+  if (showHttp.value && viewMode.value === 'live' && !isLivePaused.value) {
+    typePrimed.http = false;
+    fetchLiveRequests();
+  } else if (viewMode.value === 'archive') {
+    fetchArchiveRequests();
+  }
 };
 
 const toggleDns = () => {
   showDns.value = !showDns.value;
+  if (showDns.value && viewMode.value === 'live' && !isLivePaused.value) {
+    typePrimed.dns = false;
+    fetchLiveRequests();
+  } else if (viewMode.value === 'archive') {
+    fetchArchiveRequests();
+  }
 };
 
 const toggleSmtp = () => {
   showSmtp.value = !showSmtp.value;
+  if (showSmtp.value && viewMode.value === 'live' && !isLivePaused.value) {
+    typePrimed.smtp = false;
+    fetchLiveRequests();
+  } else if (viewMode.value === 'archive') {
+    fetchArchiveRequests();
+  }
 };
 
 const editDnsRecords = () => {

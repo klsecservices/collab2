@@ -8,4 +8,4 @@ RUN pip3 install -r requirements.txt
 
 COPY . .
 
-CMD [ "python3", "-m" , "flask", "run", "--host=0.0.0.0", "--port=80"]
+CMD ["gunicorn", "-w", "2", "-b", "0.0.0.0:80", "--threads", "4", "app:app"]
